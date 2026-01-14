@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'pages/server_list_page.dart';
+import 'pages/pay_page.dart'; // <-- add this import
 
 void main() {
   runApp(const VPNApp());
@@ -17,11 +18,27 @@ class VPNApp extends StatelessWidget {
         colorScheme: const ColorScheme.dark(),
         useMaterial3: true,
         fontFamily: 'ShareTechMono',
-        // Strongly prefer your local font everywhere (helps avoid Google Fonts fetches)
         textTheme: const TextTheme().apply(fontFamily: 'ShareTechMono'),
         primaryTextTheme: const TextTheme().apply(fontFamily: 'ShareTechMono'),
       ),
+
+      // Home stays your server list
       home: const Scaffold(body: ServerListPage()),
+
+      // Add the /pay named route
+      onGenerateRoute: (settings) {
+        if (settings.name == '/pay') {
+          final args = (settings.arguments as Map<String, String>?) ?? const {};
+          return MaterialPageRoute(
+            builder: (_) => PayPage(
+              jwt: args['jwt'] ?? '',
+              initialRegionBase: args['base'] ?? 'https://api-de.nokz.io',
+            ),
+          );
+        }
+        return null; // default handling
+      },
+
       debugShowCheckedModeBanner: false,
     );
   }

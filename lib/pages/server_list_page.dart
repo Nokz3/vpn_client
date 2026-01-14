@@ -7,27 +7,28 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/api_service.dart';
-import 'pay_page.dart'; // Account / Subscribe page
+import '../services/wg_share.dart';            // save/share + INI normalize/validate
+import 'pay_page.dart';                       // Account / Subscribe page
 
 const accent = Color(0xFF37F689);
 const bgTop = Color(0xFF0B0F0B);
 const bgBottom = Color(0xFF0B130E);
 
-// API bases
+// API bases (DE for provisioning, US for billing only)
 const deBase = 'https://api-de.nokz.io';
 const usBase = 'https://api-us.nokz.io';
 
 class ServerItem {
-  final String id;
-  final String name;
-  final String base;
+  final String id;     // region/server id (e.g. "de-fra-1" or "us-nyc-1")
+  final String name;   // display name
   final String pingHint;
-  const ServerItem(this.id, this.name, this.base, this.pingHint);
+  const ServerItem(this.id, this.name, this.pingHint);
 }
 
+// Both entries provision via DE (only the id differs)
 const servers = <ServerItem>[
-  ServerItem('de-fra-1', 'Germany • Frankfurt', deBase, '~35ms'),
-  ServerItem('us-nyc-1', 'USA • New York', usBase, '~95ms'),
+  ServerItem('de-fra-1', 'Germany • Frankfurt', '~35ms'),
+  ServerItem('us-nyc-1', 'USA • New York',      '~95ms'),
 ];
 
 class ServerListPage extends StatefulWidget {
@@ -39,23 +40,25 @@ class ServerListPage extends StatefulWidget {
 class _ServerListPageState extends State<ServerListPage> {
   bool _busy = false;
   String? _error;
+  String? _rawError; // for diagnostics copy
   String? _lastConfig;
   String? _activeServer;
+  List<String> _lastWarnings = const [];
 
-  // per-region JWT cache (so US calls don’t 401)
+  // per-base JWT cache
   final Map<String, String> _jwtByBase = {};
 
   @override
   void initState() {
     super.initState();
-    // Ensure there’s a DE token ready (your PayPage often reuses it)
+    // Warm DE so PayPage can reuse it
     _ensureJwtForBase(deBase);
   }
 
   String _jwtKeyForBase(String base) => 'jwt_${Uri.parse(base).host}';
   String _akKeyForBase(String base)  => 'account_key_${Uri.parse(base).host}';
 
-  // Create or fetch an anon JWT that’s valid for the given API base
+  // Ensure a JWT for given API base; mint anon if needed
   Future<String> _ensureJwtForBase(String base) async {
     final cached = _jwtByBase[base];
     if (cached != null && cached.isNotEmpty) return cached;
@@ -67,22 +70,17 @@ class _ServerListPageState extends State<ServerListPage> {
       return stored;
     }
 
-    // Mint anon for this base and persist BOTH jwt and account_key
     final api = ApiService(base);
     final resp = await api.anonCreate();
-
     final token = resp.accessToken;
     final accountKey = resp.accountKey;
 
     _jwtByBase[base] = token;
     await sp.setString(_jwtKeyForBase(base), token);
-
-    // Save per-base account key and a generic fallback if one isn't set yet
     await sp.setString(_akKeyForBase(base), accountKey);
     sp.getString('account_key') ?? await sp.setString('account_key', accountKey);
 
-    // Keep a legacy key for older code that might read 'jwt'
-    if (base == deBase) await sp.setString('jwt', token);
+    if (base == deBase) await sp.setString('jwt', token); // legacy
 
     return token;
   }
@@ -95,10 +93,7 @@ class _ServerListPageState extends State<ServerListPage> {
     if (!mounted) return;
     Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => PayPage(
-          jwt: jwt,
-          initialRegionBase: deBase,
-        ),
+        builder: (_) => PayPage(jwt: jwt, initialRegionBase: deBase),
       ),
     );
   }
@@ -107,24 +102,25 @@ class _ServerListPageState extends State<ServerListPage> {
     setState(() {
       _busy = true;
       _error = null;
+      _rawError = null;
       _lastConfig = null;
+      _lastWarnings = const [];
       _activeServer = s.name;
     });
     try {
       final sp = await SharedPreferences.getInstance();
 
-      // Region-scoped JWT (e.g., DE when provisioning DE)
-      final regionJwt = await _ensureJwtForBase(s.base);
+      // *** ALWAYS provision on DE ***
+      const provisionBase = deBase;
 
-      // US-scoped JWT (needed to mint entitlement on US)
+      // DE-scoped JWT
+      final regionJwt = await _ensureJwtForBase(provisionBase);
+
+      // US JWT + account key for entitlement mint (billing)
       final usJwt = await _ensureJwtForBase(usBase);
-
-      // Use the US account key (must match the US JWT subject)
-      final usAkKey = _akKeyForBase(usBase);
       final accountKeyUS =
-          sp.getString(usAkKey) ?? sp.getString('account_key') ?? '';
+          sp.getString(_akKeyForBase(usBase)) ?? sp.getString('account_key') ?? '';
 
-      // Ask US to mint an entitlement if we have the US account_key
       String? entitlement;
       if (accountKeyUS.isNotEmpty) {
         entitlement = await ApiService.mintEntitlement(
@@ -133,22 +129,57 @@ class _ServerListPageState extends State<ServerListPage> {
         );
       }
 
-      final api = ApiService(s.base);
-      final cfg = await api.userProvisionWithEntitlement(
+      final api = ApiService(provisionBase); // ALWAYS DE
+      final cfgRaw = await api.userProvisionWithEntitlement(
         jwt: regionJwt,
-        serverId: s.id,
+        serverId: s.id,                     // DE expects server_id
+        entitlement: entitlement ?? '',     // empty => trial/402 path on server
         label: 'nokz-${DateTime.now().millisecondsSinceEpoch}',
-        entitlement: entitlement, // may be null if not paid yet
       );
 
-      setState(() => _lastConfig = cfg);
+      // Sanitize + validate
+      final res = WgShare.trySanitizeAndValidate(cfgRaw);
+
+      setState(() {
+        _lastConfig = res.ini;
+        _lastWarnings = res.warnings;
+      });
+
+      if (res.errors.isNotEmpty) {
+        // STRICT==true would land here; give options
+        final details = res.errors.join('\n');
+        setState(() {
+          _rawError = 'Generated config did not pass validation:\n$details\n\nRAW:\n$cfgRaw';
+          _error = 'Generated config didn’t pass validation. You can copy details or force show the QR.';
+        });
+        if (!mounted) return;
+        await _showErrorWithForceOption(context, 'Validation failed', res.ini, cfgRaw, s.id);
+        return;
+      }
+
       if (!mounted) return;
-      _showQrSheet(context, 'Config – ${s.name}', cfg);
+      _showQrSheet(
+        context,
+        'Config – ${s.name}',
+        res.ini,
+        filenameHint: s.id.contains('de') ? 'nokz-de.conf' : 'nokz-us.conf',
+      );
     } catch (e) {
-      setState(() => _error = e.toString());
+      final raw = e.toString();
+      setState(() {
+        _rawError = raw;              // keep full text for copy/share
+        _error = _humanizeError(raw); // nicer display if it's a 402
+      });
     } finally {
       setState(() => _busy = false);
     }
+  }
+
+  String _humanizeError(String r) {
+    if (r.contains('HTTP 402') && r.contains('Subscription inactive or expired')) {
+      return 'Subscription inactive — please subscribe on the Account page, then try again.';
+    }
+    return r;
   }
 
   @override
@@ -168,7 +199,6 @@ class _ServerListPageState extends State<ServerListPage> {
             constraints: const BoxConstraints(maxWidth: 900),
             child: Column(
               children: [
-                // ---- tiny account icon, top-right ----
                 Align(
                   alignment: Alignment.topRight,
                   child: IconButton(
@@ -177,8 +207,6 @@ class _ServerListPageState extends State<ServerListPage> {
                     onPressed: _openPayPage,
                   ),
                 ),
-
-                // ---- centered header ----
                 Image.asset(
                   'assets/images/logo.png',
                   height: 64,
@@ -201,6 +229,35 @@ class _ServerListPageState extends State<ServerListPage> {
 
                 if (_error != null) ...[
                   Text(_error!, style: const TextStyle(color: Colors.redAccent)),
+                  const SizedBox(height: 8),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.start,
+                    children: [
+                      TextButton.icon(
+                        icon: const Icon(Icons.content_copy, size: 18),
+                        label: const Text('Copy raw error'),
+                        onPressed: () async {
+                          final txt = _rawError ?? _error!;
+                          await Clipboard.setData(ClipboardData(text: txt));
+                          if (!mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('Raw error copied')),
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                ],
+
+                if (_lastWarnings.isNotEmpty) ...[
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: _lastWarnings.map((w) =>
+                      Chip(label: Text(w), backgroundColor: Colors.amber.withOpacity(0.2))
+                    ).toList(),
+                  ),
                   const SizedBox(height: 12),
                 ],
 
@@ -218,12 +275,11 @@ class _ServerListPageState extends State<ServerListPage> {
                             color: accent,
                             fontSize: 18,
                             fontWeight: FontWeight.w700,
-                            letterSpacing: 1,
-                          ),
+                            letterSpacing: 1),
                         ),
-                        subtitle: Text(
-                          '${Uri.parse(s.base).host} • ${s.pingHint}',
-                          style: const TextStyle(color: Colors.white70),
+                        subtitle: const Text(
+                          'provision via api-de.nokz.io',
+                          style: TextStyle(color: Colors.white70),
                         ),
                         trailing: _busy && _activeServer == s.name
                             ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2))
@@ -243,9 +299,24 @@ class _ServerListPageState extends State<ServerListPage> {
                     width: double.infinity,
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(color: Colors.black26, borderRadius: BorderRadius.circular(8)),
-                    child: SelectableText(_lastConfig!, style: const TextStyle(fontFamily: 'monospace')),
+                    child: SelectableText(
+                      _lastConfig!,
+                      style: const TextStyle(fontFamily: 'monospace'),
+                    ),
                   ),
                 ],
+
+                const SizedBox(height: 20),
+                const Text(
+                  'Provision host: api-de.nokz.io   •   Billing host: api-us.nokz.io',
+                  style: TextStyle(color: Colors.white38, fontSize: 11),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'BUILD v403-DE-FORCED',
+                  style: TextStyle(color: Colors.white30, fontSize: 11),
+                ),
               ],
             ),
           ),
@@ -270,7 +341,53 @@ class _ServerListPageState extends State<ServerListPage> {
         ),
       );
 
-  void _showQrSheet(BuildContext context, String title, String configText) {
+  Future<void> _showErrorWithForceOption(
+      BuildContext context, String title, String sanitizedIni, String raw, String serverId) async {
+    await showDialog(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: Text(title),
+        content: SingleChildScrollView(
+          child: SelectableText(
+            'We detected issues in the generated config.\n\n'
+            'You can copy diagnostics below or still attempt import.\n\n'
+            '--- RAW BEGIN ---\n$raw\n--- RAW END ---',
+            style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Clipboard.setData(ClipboardData(text: raw));
+              Navigator.of(context).pop();
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Raw error copied')),
+              );
+            },
+            child: const Text('Copy RAW'),
+          ),
+          ElevatedButton.icon(
+            icon: const Icon(Icons.qr_code_2),
+            label: const Text('Force show QR'),
+            onPressed: () {
+              Navigator.of(context).pop();
+              _showQrSheet(
+                context,
+                'Config – ${serverId.contains("de") ? "Germany • Frankfurt" : "USA • New York"}',
+                sanitizedIni,
+                filenameHint: serverId.contains('de') ? 'nokz-de.conf' : 'nokz-us.conf',
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  // Bottom sheet that shows QR + actions; expects already-sanitized INI
+  void _showQrSheet(BuildContext context, String title, String configText, {String? filenameHint}) {
+    final normalized = WgShare.normalizeIni(configText);
+
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -298,17 +415,17 @@ class _ServerListPageState extends State<ServerListPage> {
               child: Padding(
                 padding: const EdgeInsets.all(12),
                 child: SizedBox(
-                  width: 280,
-                  height: 280,
+                  width: 340,   // bigger QR for camera reliability
+                  height: 340,
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(8),
                     child: ColoredBox(
                       color: Colors.white,
                       child: Center(
                         child: QrImageView(
-                          data: configText,
+                          data: normalized,
                           gapless: true,
-                          errorCorrectionLevel: QrErrorCorrectLevel.L,
+                          errorCorrectionLevel: QrErrorCorrectLevel.M,
                         ),
                       ),
                     ),
@@ -321,7 +438,7 @@ class _ServerListPageState extends State<ServerListPage> {
               children: [
                 ElevatedButton.icon(
                   onPressed: () {
-                    Clipboard.setData(ClipboardData(text: configText));
+                    Clipboard.setData(ClipboardData(text: normalized));
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(content: Text('Config copied to clipboard')),
                     );
@@ -336,16 +453,31 @@ class _ServerListPageState extends State<ServerListPage> {
                     builder: (_) => AlertDialog(
                       title: const Text('WireGuard Config'),
                       content: SingleChildScrollView(
-                        child: SelectableText(
-                          configText,
-                          style: const TextStyle(fontFamily: 'monospace'),
-                        ),
+                        child: SelectableText(normalized, style: const TextStyle(fontFamily: 'monospace')),
                       ),
                       actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close'))],
                     ),
                   ),
                   icon: const Icon(Icons.description_outlined),
                   label: const Text('Preview'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            // file-based import (works even if QR camera rejects)
+            Row(
+              children: [
+                Expanded(
+                  child: ElevatedButton.icon(
+                    onPressed: () async {
+                      await WgShare.shareIniFile(
+                        normalized,
+                        basename: filenameHint ?? 'nokz.conf',
+                      );
+                    },
+                    icon: const Icon(Icons.ios_share),
+                    label: const Text('Share .conf (Import via file)'),
+                  ),
                 ),
               ],
             ),
