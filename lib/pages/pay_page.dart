@@ -64,29 +64,65 @@ class _PayPageState extends State<PayPage> {
 
   bool get _activeGlobal => _isActive(_meDE) || _isActive(_meUS);
 
-  /// Reuse a JWT for the region if present; otherwise mint anon and persist
+  /// Ensure a valid JWT exists for this base.
+  /// Order:
+  /// 1) saved JWT, but only if /auth/me accepts it
+  /// 2) incoming widget.jwt, but only if valid for this base
+  /// 3) restore from saved account_key
+  /// 4) mint a fresh anon account
   Future<String> _getOrCreateJwt(ApiService api, String base) async {
     final sp = await SharedPreferences.getInstance();
+    final jwtKey = _jwtKeyForBase(base);
+    final akKey = _akKeyForBase(base);
 
-    // Reuse saved JWT for this base
-    final saved = sp.getString(_jwtKeyForBase(base));
-    if (saved != null && saved.isNotEmpty) return saved;
-
-    // If we navigated from the same base, reuse the incoming token
-    if (widget.initialRegionBase == base && widget.jwt.isNotEmpty) {
-      await sp.setString(_jwtKeyForBase(base), widget.jwt);
-      return widget.jwt;
+    Future<String> _createFresh() async {
+      final anon = await api.anonCreate();
+      await sp.setString(jwtKey, anon.accessToken);
+      await sp.setString(akKey, anon.accountKey);
+      await sp.setString('account_key', anon.accountKey);
+      await _loadAccountKeys();
+      return anon.accessToken;
     }
 
-    // Else mint anon for that base and save both jwt + account_key
-    final anon = await api.anonCreate();
-    await sp.setString(_jwtKeyForBase(base), anon.accessToken);
-    await sp.setString(_akKeyForBase(base), anon.accountKey);
-    // mirror-save so other pages (ServerList) can pick it up
-    await sp.setString('account_key', anon.accountKey);
+    // 1) Reuse saved JWT only if it is still valid
+    final saved = sp.getString(jwtKey);
+    if (saved != null && saved.isNotEmpty) {
+      try {
+        await api.me(saved);
+        return saved;
+      } catch (_) {
+        // stale/invalid token -> continue
+      }
+    }
 
-    await _loadAccountKeys(); // refresh displayed keys
-    return anon.accessToken;
+    // 2) If we navigated from the same base, try the incoming token
+    if (widget.initialRegionBase == base && widget.jwt.isNotEmpty) {
+      try {
+        await api.me(widget.jwt);
+        await sp.setString(jwtKey, widget.jwt);
+        return widget.jwt;
+      } catch (_) {
+        // invalid token -> continue
+      }
+    }
+
+    // 3) Try restoring from saved account key
+    final savedAk = (sp.getString(akKey) ?? sp.getString('account_key') ?? '').trim();
+    if (savedAk.isNotEmpty) {
+      try {
+        final restored = await api.anonRestore(savedAk);
+        await sp.setString(jwtKey, restored.accessToken);
+        await sp.setString(akKey, restored.accountKey);
+        await sp.setString('account_key', restored.accountKey);
+        await _loadAccountKeys();
+        return restored.accessToken;
+      } catch (_) {
+        // restore failed -> continue
+      }
+    }
+
+    // 4) Last resort: create fresh anon account
+    return _createFresh();
   }
 
   Future<void> _refreshAllStatus() async {
