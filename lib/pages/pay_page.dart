@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show Clipboard, ClipboardData; // for copy
-import 'package:shared_preferences/shared_preferences.dart';          // save/load keys
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../services/api_service.dart';
 
@@ -34,25 +33,13 @@ class _PayPageState extends State<PayPage> {
   Map<String, dynamic>? _meDE;
   Map<String, dynamic>? _meUS;
 
-  // We’ll surface an account key so users can restore on other devices.
-  String? _accountKeyUS;
-  String? _accountKeyDE;
-
   String _jwtKeyForBase(String base) => 'jwt_${Uri.parse(base).host}';
   String _akKeyForBase(String base)  => 'account_key_${Uri.parse(base).host}';
 
   @override
   void initState() {
     super.initState();
-    _loadAccountKeys();
     _refreshAllStatus();
-  }
-
-  Future<void> _loadAccountKeys() async {
-    final sp = await SharedPreferences.getInstance();
-    _accountKeyUS = sp.getString(_akKeyForBase(usBase));
-    _accountKeyDE = sp.getString(_akKeyForBase(deBase));
-    if (mounted) setState(() {});
   }
 
   bool _isActive(Map<String, dynamic>? me) {
@@ -64,65 +51,37 @@ class _PayPageState extends State<PayPage> {
 
   bool get _activeGlobal => _isActive(_meDE) || _isActive(_meUS);
 
-  /// Ensure a valid JWT exists for this base.
-  /// Order:
-  /// 1) saved JWT, but only if /auth/me accepts it
-  /// 2) incoming widget.jwt, but only if valid for this base
-  /// 3) restore from saved account_key
-  /// 4) mint a fresh anon account
+  /// Restore from a website/admin-issued key. Never mint a new anon account.
   Future<String> _getOrCreateJwt(ApiService api, String base) async {
     final sp = await SharedPreferences.getInstance();
     final jwtKey = _jwtKeyForBase(base);
     final akKey = _akKeyForBase(base);
 
-    Future<String> _createFresh() async {
-      final anon = await api.anonCreate();
-      await sp.setString(jwtKey, anon.accessToken);
-      await sp.setString(akKey, anon.accountKey);
-      await sp.setString('account_key', anon.accountKey);
-      await _loadAccountKeys();
-      return anon.accessToken;
-    }
-
-    // 1) Reuse saved JWT only if it is still valid
     final saved = sp.getString(jwtKey);
     if (saved != null && saved.isNotEmpty) {
       try {
         await api.me(saved);
         return saved;
-      } catch (_) {
-        // stale/invalid token -> continue
-      }
+      } catch (_) {}
     }
 
-    // 2) If we navigated from the same base, try the incoming token
     if (widget.initialRegionBase == base && widget.jwt.isNotEmpty) {
       try {
         await api.me(widget.jwt);
         await sp.setString(jwtKey, widget.jwt);
         return widget.jwt;
-      } catch (_) {
-        // invalid token -> continue
-      }
+      } catch (_) {}
     }
 
-    // 3) Try restoring from saved account key
     final savedAk = (sp.getString(akKey) ?? sp.getString('account_key') ?? '').trim();
     if (savedAk.isNotEmpty) {
-      try {
-        final restored = await api.anonRestore(savedAk);
-        await sp.setString(jwtKey, restored.accessToken);
-        await sp.setString(akKey, restored.accountKey);
-        await sp.setString('account_key', restored.accountKey);
-        await _loadAccountKeys();
-        return restored.accessToken;
-      } catch (_) {
-        // restore failed -> continue
-      }
+      final restored = await api.anonRestore(savedAk);
+      await sp.setString(jwtKey, restored.accessToken);
+      await sp.setString(akKey, savedAk);
+      await sp.setString('account_key', savedAk);
+      return restored.accessToken;
     }
-
-    // 4) Last resort: create fresh anon account
-    return _createFresh();
+    throw ApiError('Add an account key from nokz.io first.');
   }
 
   Future<void> _refreshAllStatus() async {
@@ -165,14 +124,7 @@ class _PayPageState extends State<PayPage> {
       // Reuse existing US JWT if we have it; otherwise mint anon and SAVE it.
       String jwtUS = sp.getString(_jwtKeyForBase(usBase)) ?? '';
       if (jwtUS.isEmpty) {
-        final anon = await billingApi.anonCreate();
-        jwtUS = anon.accessToken;
-        await sp.setString(_jwtKeyForBase(usBase), anon.accessToken);
-        await sp.setString(_akKeyForBase(usBase), anon.accountKey);
-        // mirror-save (global)
-        await sp.setString('account_key', anon.accountKey);
-
-        await _loadAccountKeys();
+        jwtUS = await _getOrCreateJwt(billingApi, usBase);
       }
 
       final r = await billingApi.pay(jwt: jwtUS, plan: plan);
@@ -221,11 +173,9 @@ class _PayPageState extends State<PayPage> {
 
       final sp = await SharedPreferences.getInstance();
       await sp.setString(_jwtKeyForBase(usBase), resp.accessToken);
-      await sp.setString(_akKeyForBase(usBase), resp.accountKey);
-      // mirror-save (global)
-      await sp.setString('account_key', resp.accountKey);
+      await sp.setString(_akKeyForBase(usBase), key);
+      await sp.setString('account_key', key);
 
-      await _loadAccountKeys();
       await _refreshAllStatus();
 
       if (!mounted) return;
@@ -244,9 +194,6 @@ class _PayPageState extends State<PayPage> {
   Widget build(BuildContext context) {
     final statusText  = _activeGlobal ? 'Status: ACTIVE (global)' : 'Status: INACTIVE';
     final statusColor = _activeGlobal ? accent : Colors.orangeAccent;
-
-    // Prefer showing the US account key (billing region), else DE, else none
-    final accountKey = _accountKeyUS ?? _accountKeyDE;
 
     return Scaffold(
       appBar: AppBar(title: const Text('Subscribe')),
@@ -268,36 +215,19 @@ class _PayPageState extends State<PayPage> {
               ],
             ),
 
-            // Account key (for restore on another device)
-            if (accountKey != null) ...[
-              const SizedBox(height: 6),
-              Row(
-                children: [
-                  Expanded(
-                    child: SelectableText(
-                      'Account key: $accountKey',
-                      style: const TextStyle(color: Colors.white54, fontSize: 12),
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: 'Copy account key',
-                    icon: const Icon(Icons.copy, size: 18),
-                    onPressed: () {
-                      Clipboard.setData(ClipboardData(text: accountKey));
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Account key copied')),
-                      );
-                    },
-                  ),
-                  const SizedBox(width: 6),
-                  OutlinedButton.icon(
-                    onPressed: _busy ? null : _restoreAccountDialog,
-                    icon: const Icon(Icons.key),
-                    label: const Text('Restore account'),
-                  ),
-                ],
+            const SizedBox(height: 10),
+            const Text(
+              'Account keys are issued at nokz.io/account (or by an admin). Add one on the home screen. The key is never shown here.',
+              style: TextStyle(color: Colors.white54, fontSize: 12),
+            ),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                onPressed: _busy ? null : _restoreAccountDialog,
+                icon: const Icon(Icons.vpn_key_outlined),
+                label: const Text('Add account key'),
               ),
-            ],
+            ),
 
             const SizedBox(height: 16),
 
