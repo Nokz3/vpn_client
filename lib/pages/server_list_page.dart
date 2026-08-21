@@ -51,49 +51,111 @@ class _ServerListPageState extends State<ServerListPage> {
   @override
   void initState() {
     super.initState();
-    // Warm DE so PayPage can reuse it
-    _ensureJwtForBase(deBase);
+    _loadSavedKey();
   }
 
-  String _jwtKeyForBase(String base) => 'jwt_${Uri.parse(base).host}';
-  String _akKeyForBase(String base)  => 'account_key_${Uri.parse(base).host}';
+  Future<void> _loadSavedKey() async {
+    final sp = await SharedPreferences.getInstance();
+    final jwt = sp.getString(_jwtKeyForBase(usBase)) ??
+        sp.getString(_jwtKeyForBase(deBase)) ??
+        sp.getString('jwt');
+    if (jwt != null && jwt.isNotEmpty) {
+      _jwtByBase[usBase] = jwt;
+      _jwtByBase[deBase] = jwt;
+    }
+    if (mounted) setState(() {});
+  }
 
-  // Ensure a JWT for given API base; mint anon if needed
-  Future<String> _ensureJwtForBase(String base) async {
+  bool get _hasAccount => _jwtByBase.values.any((t) => t.isNotEmpty);
+
+  String _jwtKeyForBase(String base) => 'jwt_${Uri.parse(base).host}';
+  String _akKeyForBase(String base) => 'account_key_${Uri.parse(base).host}';
+
+  /// Restore a website/admin-issued key. Never mint a new one in the app.
+  Future<String> _jwtFromSavedKey(String base) async {
     final cached = _jwtByBase[base];
     if (cached != null && cached.isNotEmpty) return cached;
-
     final sp = await SharedPreferences.getInstance();
-    final stored = sp.getString(_jwtKeyForBase(base));
-    if (stored != null && stored.isNotEmpty) {
-      _jwtByBase[base] = stored;
-      return stored;
+    final storedJwt = sp.getString(_jwtKeyForBase(base)) ?? sp.getString('jwt');
+    if (storedJwt != null && storedJwt.isNotEmpty) {
+      _jwtByBase[base] = storedJwt;
+      return storedJwt;
     }
-
+    final savedAk = (sp.getString(_akKeyForBase(base)) ?? sp.getString('account_key') ?? '').trim();
+    if (savedAk.isEmpty) {
+      throw ApiError('Add an account key from nokz.io before connecting.');
+    }
     final api = ApiService(base);
-    final resp = await api.anonCreate();
-    final token = resp.accessToken;
-    final accountKey = resp.accountKey;
+    final resp = await api.anonRestore(savedAk);
+    _jwtByBase[base] = resp.accessToken;
+    await sp.setString(_jwtKeyForBase(base), resp.accessToken);
+    await sp.setString(_akKeyForBase(base), savedAk);
+    await sp.setString('account_key', savedAk);
+    if (base == deBase) await sp.setString('jwt', resp.accessToken);
+    return resp.accessToken;
+  }
 
-    _jwtByBase[base] = token;
-    await sp.setString(_jwtKeyForBase(base), token);
-    await sp.setString(_akKeyForBase(base), accountKey);
-    sp.getString('account_key') ?? await sp.setString('account_key', accountKey);
-
-    if (base == deBase) await sp.setString('jwt', token); // legacy
-
-    return token;
+  Future<void> _addAccountKeyDialog() async {
+    final controller = TextEditingController();
+    final key = await showDialog<String>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('Add account key'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(
+            hintText: 'Paste key from nokz.io (NOKZ-…)',
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(context, controller.text.trim()),
+            child: const Text('Add'),
+          ),
+        ],
+      ),
+    );
+    if (key == null || key.isEmpty) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final api = ApiService(usBase);
+      final resp = await api.anonRestore(key);
+      final sp = await SharedPreferences.getInstance();
+      await sp.setString(_jwtKeyForBase(usBase), resp.accessToken);
+      await sp.setString(_jwtKeyForBase(deBase), resp.accessToken);
+      await sp.setString(_akKeyForBase(usBase), key);
+      await sp.setString(_akKeyForBase(deBase), key);
+      await sp.setString('account_key', key);
+      await sp.setString('jwt', resp.accessToken);
+      _jwtByBase[usBase] = resp.accessToken;
+      _jwtByBase[deBase] = resp.accessToken;
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Account key added. It is stored on this device only.')),
+      );
+      setState(() {});
+    } catch (e) {
+      setState(() => _error = _humanizeError(e.toString()));
+    } finally {
+      setState(() => _busy = false);
+    }
   }
 
   Future<void> _openPayPage() async {
-    final sp = await SharedPreferences.getInstance();
-    final jwt = sp.getString(_jwtKeyForBase(deBase)) ??
-        sp.getString('jwt') ??
-        await _ensureJwtForBase(deBase);
+    String jwt = '';
+    try {
+      jwt = await _jwtFromSavedKey(usBase);
+    } catch (_) {
+      jwt = '';
+    }
     if (!mounted) return;
     Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => PayPage(jwt: jwt, initialRegionBase: deBase),
+        builder: (_) => PayPage(jwt: jwt, initialRegionBase: usBase),
       ),
     );
   }
@@ -114,10 +176,8 @@ class _ServerListPageState extends State<ServerListPage> {
       const provisionBase = deBase;
 
       // DE-scoped JWT
-      final regionJwt = await _ensureJwtForBase(provisionBase);
-
-      // US JWT + account key for entitlement mint (billing)
-      final usJwt = await _ensureJwtForBase(usBase);
+      final regionJwt = await _jwtFromSavedKey(provisionBase);
+      final usJwt = await _jwtFromSavedKey(usBase);
       final accountKeyUS =
           sp.getString(_akKeyForBase(usBase)) ?? sp.getString('account_key') ?? '';
 
@@ -225,7 +285,20 @@ class _ServerListPageState extends State<ServerListPage> {
                 ),
                 const SizedBox(height: 6),
                 const Text('No logs • 100% privacy', style: TextStyle(color: Colors.white70, letterSpacing: 1.2)),
-                const SizedBox(height: 24),
+                const SizedBox(height: 20),
+                OutlinedButton.icon(
+                  onPressed: _busy ? null : _addAccountKeyDialog,
+                  icon: const Icon(Icons.vpn_key_outlined, color: Colors.white70),
+                  label: Text(_hasAccount ? 'Replace account key' : 'Add account key'),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  _hasAccount
+                      ? 'Account key is stored on this device. Generate keys at nokz.io/account.'
+                      : 'No key on this device. Generate one at nokz.io/account (or ask an admin), then add it here.',
+                  style: const TextStyle(color: Colors.white54, fontSize: 12),
+                  textAlign: TextAlign.center,
+                ),
 
                 if (_error != null) ...[
                   Text(_error!, style: const TextStyle(color: Colors.redAccent)),
