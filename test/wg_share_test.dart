@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vpn_client/services/wg_share.dart';
 
@@ -38,6 +40,13 @@ void main() {
     final res = WgShare.trySanitizeAndValidate(crlf);
     expect(res.errors, isEmpty);
     expect(res.ini.contains('\r'), isFalse);
+  });
+
+  test('desktop exports through a save dialog, not the share sheet', () {
+    // The macOS/Windows/Linux share sheet only offers send targets, so the
+    // config must be written with a save dialog on those platforms.
+    final expected = Platform.isMacOS || Platform.isWindows || Platform.isLinux;
+    expect(WgShare.isDesktop, expected);
   });
 
   test('flags a config that is missing the peer endpoint', () {

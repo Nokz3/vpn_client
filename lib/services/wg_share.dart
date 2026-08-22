@@ -1,6 +1,8 @@
 // lib/services/wg_share.dart
 import 'dart:convert';
 import 'dart:io';
+import 'package:file_selector/file_selector.dart' as fs;
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
@@ -163,6 +165,43 @@ class WgShare {
   static Future<void> shareIniFile(String ini, {String basename = 'nokz.conf'}) async {
     final p = await saveIniToTemp(ini, basename: basename);
     await Share.shareXFiles([XFile(p)], text: 'WireGuard config');
+  }
+
+  /// True where the OS share sheet cannot write a file to disk. macOS, Windows
+  /// and Linux only offer send targets (AirDrop, Messages, ...), so the config
+  /// has to go through a save dialog instead.
+  static bool get isDesktop =>
+      !kIsWeb && (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
+
+  /// Desktop save dialog. Returns the written path, or null if cancelled.
+  static Future<String?> saveIniWithDialog(
+    String ini, {
+    String basename = 'nokz.conf',
+  }) async {
+    final text = normalizeIni(ini);
+    final location = await fs.getSaveLocation(
+      suggestedName: basename,
+      acceptedTypeGroups: const [
+        fs.XTypeGroup(label: 'WireGuard config', extensions: ['conf']),
+      ],
+    );
+    if (location == null) return null;
+
+    var path = location.path;
+    if (!path.toLowerCase().endsWith('.conf')) path = '$path.conf';
+    await File(path).writeAsString(text);
+    return path;
+  }
+
+  /// Save on desktop, share sheet on mobile. Returns the saved path when the
+  /// config was written to disk, otherwise null.
+  static Future<String?> exportIni(
+    String ini, {
+    String basename = 'nokz.conf',
+  }) async {
+    if (isDesktop) return saveIniWithDialog(ini, basename: basename);
+    await shareIniFile(ini, basename: basename);
+    return null;
   }
 }
 
