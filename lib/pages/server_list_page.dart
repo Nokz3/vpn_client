@@ -542,13 +542,31 @@ class _ServerListPageState extends State<ServerListPage> {
                 Expanded(
                   child: ElevatedButton.icon(
                     onPressed: () async {
-                      await WgShare.shareIniFile(
-                        normalized,
-                        basename: filenameHint ?? 'nokz.conf',
-                      );
+                      final messenger = ScaffoldMessenger.of(context);
+                      try {
+                        final saved = await WgShare.exportIni(
+                          normalized,
+                          basename: filenameHint ?? 'nokz.conf',
+                        );
+                        if (saved != null) {
+                          messenger.showSnackBar(
+                            SnackBar(
+                              content: Text('Saved to $saved — import it in the WireGuard app'),
+                            ),
+                          );
+                        }
+                      } catch (e) {
+                        messenger.showSnackBar(
+                          SnackBar(content: Text('Could not save the config: $e')),
+                        );
+                      }
                     },
-                    icon: const Icon(Icons.ios_share),
-                    label: const Text('Share .conf (Import via file)'),
+                    icon: Icon(WgShare.isDesktop ? Icons.download : Icons.ios_share),
+                    label: Text(
+                      WgShare.isDesktop
+                          ? 'Save .conf (Import into WireGuard)'
+                          : 'Share .conf (Import via file)',
+                    ),
                   ),
                 ),
               ],

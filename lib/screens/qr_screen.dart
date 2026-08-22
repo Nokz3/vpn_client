@@ -34,21 +34,41 @@ class WgQrView extends StatelessWidget {
             Row(
               children: [
                 Expanded(
-                  child: ElevatedButton(
-                    onPressed: () async {
-                      await WgShare.shareIniFile(
-                        iniText,
-                        basename: filename ?? 'nokz.conf',
-                      );
-                    },
-                    child: const Text('Share .conf (Import via file)'),
+                  child: Builder(
+                    builder: (ctx) => ElevatedButton(
+                      onPressed: () async {
+                        final messenger = ScaffoldMessenger.of(ctx);
+                        try {
+                          final saved = await WgShare.exportIni(
+                            iniText,
+                            basename: filename ?? 'nokz.conf',
+                          );
+                          if (saved != null) {
+                            messenger.showSnackBar(
+                              SnackBar(content: Text('Saved to $saved')),
+                            );
+                          }
+                        } catch (e) {
+                          messenger.showSnackBar(
+                            SnackBar(content: Text('Could not save the config: $e')),
+                          );
+                        }
+                      },
+                      child: Text(
+                        WgShare.isDesktop
+                            ? 'Save .conf (Import into WireGuard)'
+                            : 'Share .conf (Import via file)',
+                      ),
+                    ),
                   ),
                 ),
               ],
             ),
             const SizedBox(height: 8),
-            const Text(
-              'Tip: if camera import fails, tap Share and pick the WireGuard app.',
+            Text(
+              WgShare.isDesktop
+                  ? 'Tip: save the file, then in the WireGuard app choose Import tunnel(s) from file.'
+                  : 'Tip: if camera import fails, tap Share and pick the WireGuard app.',
               textAlign: TextAlign.center,
             ),
           ],
