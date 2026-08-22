@@ -122,11 +122,8 @@ class ApiService {
     String? entitlement,          // may be null/empty
     String? label,                // optional
   }) async {
-    // Decide the correct base by serverId prefix
-    final String effectiveBase =
-        serverId.startsWith('us-') ? 'https://api-us.nokz.io'
-      : serverId.startsWith('de-') ? 'https://api-de.nokz.io'
-      : base; // fallback to whatever was provided
+    // Always provision via US so subscription checks and DE proxy stay in one place.
+    final String effectiveBase = 'https://api-us.nokz.io';
 
     Uri _uEff(String p) => Uri.parse('$effectiveBase$p');
 

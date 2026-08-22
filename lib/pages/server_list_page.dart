@@ -172,11 +172,10 @@ class _ServerListPageState extends State<ServerListPage> {
     try {
       final sp = await SharedPreferences.getInstance();
 
-      // *** ALWAYS provision on DE ***
-      const provisionBase = deBase;
+      // Provision through US. US checks the live subscription and, for DE
+      // servers, proxies to the DE node with the node token.
+      const provisionBase = usBase;
 
-      // DE-scoped JWT
-      final regionJwt = await _jwtFromSavedKey(provisionBase);
       final usJwt = await _jwtFromSavedKey(usBase);
       final accountKeyUS =
           sp.getString(_akKeyForBase(usBase)) ?? sp.getString('account_key') ?? '';
@@ -189,11 +188,11 @@ class _ServerListPageState extends State<ServerListPage> {
         );
       }
 
-      final api = ApiService(provisionBase); // ALWAYS DE
+      final api = ApiService(provisionBase);
       final cfgRaw = await api.userProvisionWithEntitlement(
-        jwt: regionJwt,
-        serverId: s.id,                     // DE expects server_id
-        entitlement: entitlement ?? '',     // empty => trial/402 path on server
+        jwt: usJwt,
+        serverId: s.id,
+        entitlement: entitlement ?? '',
         label: 'nokz-${DateTime.now().millisecondsSinceEpoch}',
       );
 
