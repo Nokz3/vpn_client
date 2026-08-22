@@ -14,6 +14,16 @@ if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(FileInputStream(keystorePropertiesFile))
 }
 
+// Read "version: <name>+<code>" straight from pubspec.yaml. The flutter
+// extension exposes versionCode/versionName differently across Flutter
+// releases, which breaks the build whenever CI moves to another SDK.
+val pubspecVersion: String = rootProject.file("../pubspec.yaml").readLines()
+    .first { it.startsWith("version:") }
+    .substringAfter("version:")
+    .trim()
+val flutterVersionName: String = pubspecVersion.substringBefore("+")
+val flutterVersionCode: Int = pubspecVersion.substringAfter("+", "1").toIntOrNull() ?: 1
+
 android {
     ndkVersion = "27.0.12077973"
     namespace = "io.nokz.vpn_client"
@@ -24,8 +34,8 @@ android {
         applicationId = "io.nokz.vpn_client"
         minSdk = flutter.minSdkVersion.toInt()
         targetSdk = flutter.targetSdkVersion.toInt()
-        versionCode = flutter.versionCode.toInt()
-        versionName = flutter.versionName
+        versionCode = flutterVersionCode
+        versionName = flutterVersionName
     }
 
     compileOptions {

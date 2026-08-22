@@ -47,7 +47,9 @@ jobs:
           path: dist/*
 
   windows:
-    runs-on: windows-latest
+    # Flutter 3.22 only knows Visual Studio generators up to 2022; the rolling
+    # windows-latest image ships a newer VS and CMake generation fails.
+    runs-on: windows-2022
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
