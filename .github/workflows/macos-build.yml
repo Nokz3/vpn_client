@@ -4,17 +4,20 @@ on:
   push:
     branches: [ main ]
 
+permissions:
+  contents: write
+
 jobs:
   build:
-    runs-on: macos-13   # x64 runner
+    runs-on: macos-13
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Flutter (pin exact version)
+      - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.22.0'    # numeric version
+          flutter-version: '3.22.0'
           channel: stable
           architecture: x64
           cache: true
@@ -22,10 +25,9 @@ jobs:
       - name: Show versions
         run: |
           flutter --version
-          dart --version
           sw_vers
 
-      - name: Enable macOS & ensure platform folder
+      - name: Enable macOS
         run: |
           flutter config --enable-macos-desktop
           if [ ! -d macos ]; then
@@ -35,29 +37,56 @@ jobs:
       - name: Get dependencies
         run: flutter pub get
 
-      # CocoaPods is sometimes needed by plugins on macOS; install if missing
       - name: Ensure CocoaPods
-        run: |
-          pod --version || sudo gem install cocoapods
+        run: pod --version || sudo gem install cocoapods
 
       - name: Build macOS (release)
         run: |
           set -euxo pipefail
           flutter build macos --release -v 2>&1 | tee build.log
 
-      - name: Package app
+      - name: Sign, rename, and zip
         run: |
+          set -euxo pipefail
           APP_PATH=$(ls -d build/macos/Build/Products/Release/*.app | head -n1)
-          echo "APP_PATH=$APP_PATH"
-          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" nokz-macos.zip
+          DEST="$(dirname "$APP_PATH")/NOKZ.app"
+          if [ "$APP_PATH" != "$DEST" ]; then
+            rm -rf "$DEST"
+            mv "$APP_PATH" "$DEST"
+          fi
+          codesign --force --deep --sign - "$DEST"
+          mkdir -p dist
+          cp packaging/README-macOS.txt dist/README-macOS.txt
+          ditto -c -k --keepParent "$DEST" dist/nokz-macos.zip
+          shasum -a 256 dist/nokz-macos.zip | awk '{print $1 "  nokz-macos.zip"}' > dist/nokz-macos.zip.sha256
+          ls -la dist
+          codesign -dv --verbose=2 "$DEST"
 
       - name: Upload app artifact
         uses: actions/upload-artifact@v4
         with:
           name: nokz-macos.zip
-          path: nokz-macos.zip
+          path: |
+            dist/nokz-macos.zip
+            dist/nokz-macos.zip.sha256
+            dist/README-macOS.txt
 
-      - name: Upload build log (always)
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: macos-latest
+          name: NOKZ macOS
+          make_latest: true
+          files: |
+            dist/nokz-macos.zip
+            dist/nokz-macos.zip.sha256
+          body: |
+            Unsigned `NOKZ.app` (ad-hoc signed). Gatekeeper will warn until we notarize with an Apple Developer ID.
+
+            Unzip, then either **Privacy & Security → Open Anyway**, or:
+            `xattr -cr NOKZ.app && open NOKZ.app`
+
+      - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
