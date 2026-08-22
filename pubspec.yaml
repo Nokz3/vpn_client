@@ -12,7 +12,8 @@ dependencies:
   http: ^1.2.2
   path_provider: ^2.1.5
   qr_flutter: ^4.1.0
-  share_plus: ^12.0.1
+  # share_plus 12 needs the newer Flutter Gradle plugin (android.flutter extension)
+  share_plus: ^10.1.4
   shared_preferences: ^2.2.3
   url_launcher: ^6.3.0
 
